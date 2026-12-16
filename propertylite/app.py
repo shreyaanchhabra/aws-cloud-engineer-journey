@@ -4,7 +4,7 @@ import pymysql
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
-VERSION = "2.0"
+VERSION = "2.1"
 
 
 def get_connection():
