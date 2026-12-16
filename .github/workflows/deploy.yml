@@ -1,26 +1,68 @@
-name: Deploy PropertyLite to ECS
+name: Deploy PropertyLite to production
 
-on: { push: { branches: [main] } }
+on:
+  push:
+    branches: [main]
+    paths: ["propertylite/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
 
-permissions: { id-token: write, contents: read }
+concurrency: production
+
+env:
+  NAME: propertylite-prod
+  SERVICE: property-api-service
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::464079170097:role/github-actions-deploy-role
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: us-east-1
 
-      - run: aws ecr get-login-password | docker login --username AWS --password-stdin 464079170097.dkr.ecr.us-east-1.amazonaws.com
+      - name: Build and push the image, tagged with the commit
+        run: |
+          REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.us-east-1.amazonaws.com"
+          IMAGE="$REGISTRY/$NAME:${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          docker build -t "$IMAGE" propertylite
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
-      - run: |
-          cd propertylite
-          docker build -t property-api .
-          docker tag property-api:latest 464079170097.dkr.ecr.us-east-1.amazonaws.com/property-api:latest
-          docker push 464079170097.dkr.ecr.us-east-1.amazonaws.com/property-api:latest
+      - name: Register a new task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "$NAME" --query taskDefinition > current.json
+          jq --arg image "$IMAGE" '.containerDefinitions[0].image = $image
+            | {family, executionRoleArn, networkMode, containerDefinitions, requiresCompatibilities, cpu, memory}' current.json > new.json
+          TASK_DEF=$(aws ecs register-task-definition --cli-input-json file://new.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          echo "TASK_DEF=$TASK_DEF" >> "$GITHUB_ENV"
 
-      - run: aws ecs update-service --cluster training-cluster --service property-api-service --force-new-deployment
+      - name: Make sure the database table exists
+        run: |
+          NETWORK=$(aws ecs describe-services --cluster "$NAME" --services "$SERVICE" \
+            --query "services[0].networkConfiguration" --output json)
+          TASK=$(aws ecs run-task --cluster "$NAME" --task-definition "$TASK_DEF" --launch-type FARGATE \
+            --network-configuration "$NETWORK" \
+            --overrides '{"containerOverrides":[{"name":"property-api","command":["python3","db_tool.py","seed"]}]}' \
+            --query "tasks[0].taskArn" --output text)
+          aws ecs wait tasks-stopped --cluster "$NAME" --tasks "$TASK"
+          CODE=$(aws ecs describe-tasks --cluster "$NAME" --tasks "$TASK" --query "tasks[0].containers[0].exitCode" --output text)
+          echo "Seed task exit code: $CODE"
+          test "$CODE" = "0"
+
+      - name: Deploy and confirm the new version is live
+        run: |
+          aws ecs update-service --cluster "$NAME" --service "$SERVICE" --task-definition "$TASK_DEF" > /dev/null
+          aws ecs wait services-stable --cluster "$NAME" --services "$SERVICE"
+          LIVE=$(aws ecs describe-services --cluster "$NAME" --services "$SERVICE" --query "services[0].taskDefinition" --output text)
+          if [ "$LIVE" != "$TASK_DEF" ]; then
+            echo "ECS rolled back to $LIVE"
+            exit 1
+          fi
